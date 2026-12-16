@@ -1,14 +1,17 @@
-
 package com.example.fireplace4k
 
 import android.app.Activity
 import android.graphics.Color
+import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -19,29 +22,20 @@ class MainActivity : Activity() {
 
     private var player: ExoPlayer? = null
     private var playerView: PlayerView? = null
-    private var crackling: MediaPlayer? = null
+    private var cracklingPlayer: MediaPlayer? = null
+    private var isActivityStarted = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        hideSystemUI()
+        setContentView(createPlayerView())
 
-        playFireplace()
-        prepareCrackling()
+        initializeVideoPlayer()
+        prepareCracklingAudio()
     }
 
-    private fun hideSystemUI() {
-        window.decorView.systemUiVisibility =
-            (View.SYSTEM_UI_FLAG_FULLSCREEN
-                or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
-    }
-
-    private fun playFireplace() {
+    private fun createPlayerView(): View {
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
@@ -57,32 +51,37 @@ class MainActivity : Activity() {
         }
 
         root.addView(playerView)
-        setContentView(root)
+        return root
+    }
 
-        player = ExoPlayer.Builder(this).build().also { exo ->
-            playerView?.player = exo
+    private fun initializeVideoPlayer() {
+        player = ExoPlayer.Builder(this).build().also { exoPlayer ->
+            playerView?.player = exoPlayer
 
-            exo.addListener(object : Player.Listener {
-                override fun onRenderedFirstFrame() {
-                    if (crackling?.isPlaying == false) {
-                        crackling?.start()
-                    }
+            exoPlayer.addListener(object : Player.Listener {
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    syncCracklingAudio()
                 }
             })
 
-            exo.setMediaItem(
+            exoPlayer.setMediaItem(
                 MediaItem.fromUri(Uri.parse("asset:///fireplace.mp4"))
             )
-            exo.repeatMode = Player.REPEAT_MODE_ONE
-            exo.prepare()
-            exo.playWhenReady = true
+            exoPlayer.repeatMode = Player.REPEAT_MODE_ONE
+            exoPlayer.prepare()
         }
     }
 
-    private fun prepareCrackling() {
+    private fun prepareCracklingAudio() {
         try {
             assets.openFd("fire_crackling.mp3").use { descriptor ->
-                crackling = MediaPlayer().apply {
+                cracklingPlayer = MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
                     setDataSource(
                         descriptor.fileDescriptor,
                         descriptor.startOffset,
@@ -90,60 +89,96 @@ class MainActivity : Activity() {
                     )
                     isLooping = true
                     setVolume(0.8f, 0.8f)
-                    prepare()
+                    setOnPreparedListener {
+                        syncCracklingAudio()
+                    }
+                    setOnErrorListener { _, _, _ ->
+                        releaseCracklingAudio()
+                        true
+                    }
+                    prepareAsync()
                 }
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (exception: Exception) {
+            exception.printStackTrace()
+            releaseCracklingAudio()
+        }
+    }
+
+    private fun syncCracklingAudio() {
+        val audioPlayer = cracklingPlayer ?: return
+        val shouldPlay = isActivityStarted && player?.isPlaying == true
+
+        try {
+            if (shouldPlay && !audioPlayer.isPlaying) {
+                audioPlayer.start()
+            } else if (!shouldPlay && audioPlayer.isPlaying) {
+                audioPlayer.pause()
+            }
+        } catch (exception: IllegalStateException) {
+            exception.printStackTrace()
+        }
+    }
+
+    private fun releaseCracklingAudio() {
+        cracklingPlayer?.release()
+        cracklingPlayer = null
+    }
+
+    private fun hideSystemUi() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            hide(WindowInsetsCompat.Type.systemBars())
+            systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
     }
 
     override fun onStart() {
         super.onStart()
-
-        hideSystemUI()
+        isActivityStarted = true
+        hideSystemUi()
 
         playerView?.player = player
-
-        player?.let { exo ->
-            if (exo.playbackState == Player.STATE_IDLE) {
-                exo.prepare()
+        player?.let { exoPlayer ->
+            if (exoPlayer.playbackState == Player.STATE_IDLE) {
+                exoPlayer.prepare()
             }
-
-            exo.playWhenReady = true
+            exoPlayer.playWhenReady = true
         }
 
-        crackling?.let { audio ->
-            if (!audio.isPlaying) {
-                try {
-                    audio.start()
-                } catch (e: IllegalStateException) {
-                    e.printStackTrace()
-                }
-            }
-        }
+        syncCracklingAudio()
     }
 
     override fun onStop() {
+        isActivityStarted = false
         player?.playWhenReady = false
 
-        crackling?.let { audio ->
-            if (audio.isPlaying) {
-                audio.pause()
+        cracklingPlayer?.let { audioPlayer ->
+            try {
+                if (audioPlayer.isPlaying) {
+                    audioPlayer.pause()
+                }
+            } catch (exception: IllegalStateException) {
+                exception.printStackTrace()
             }
         }
 
         super.onStop()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            hideSystemUi()
+        }
+    }
+
     override fun onDestroy() {
         playerView?.player = null
-
         player?.release()
         player = null
-
-        crackling?.release()
-        crackling = null
+        releaseCracklingAudio()
 
         super.onDestroy()
     }
